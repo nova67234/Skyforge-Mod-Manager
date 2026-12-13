@@ -52,6 +52,8 @@ pub struct FileInfo {
     pub file_name: String,
     #[serde(default)]
     pub size_kb: u64,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 impl FileInfo {
@@ -86,6 +88,9 @@ pub struct SearchMod {
     pub endorsements: u64,
     #[serde(default)]
     pub thumbnail_url: Option<String>,
+    /// Marked 18+ on Nexus Mods.
+    #[serde(default)]
+    pub adult_content: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,19 +125,62 @@ impl Requirements {
     }
 }
 
-/// Download progress shared between the worker and the UI.
+/// Progress of a download or an unpack, shared between the worker and the UI.
 #[derive(Default)]
 pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub cancel: AtomicBool,
+    /// When the work began, for estimating how long is left.
+    started: std::sync::OnceLock<std::time::Instant>,
 }
 
 impl Progress {
+    /// Starts counting towards `total` bytes (0 when the size isn't known).
+    pub fn begin(&self, total: u64) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        self.started.get_or_init(std::time::Instant::now);
+    }
+
+    pub fn add(&self, bytes: u64) {
+        self.done.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     pub fn fraction(&self) -> Option<f32> {
         let total = self.total.load(Ordering::Relaxed);
         (total > 0).then(|| self.done.load(Ordering::Relaxed) as f32 / total as f32)
     }
+
+    /// "45%" and, once there's enough to go on, "about 2 min left". `None` while the
+    /// total isn't known.
+    pub fn status(&self) -> Option<(String, Option<String>)> {
+        let (done, total) = (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed));
+        let elapsed = self.started.get().map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        (total > 0).then(|| (percent_text(done, total), time_left(done, total, elapsed)))
+    }
+}
+
+/// "45%" — never "100%" until every byte is really in.
+fn percent_text(done: u64, total: u64) -> String {
+    let pct = (done.min(total) as u128 * 100 / total.max(1) as u128) as u64;
+    format!("{}%", if done < total { pct.min(99) } else { 100 })
+}
+
+/// How long the rest should take at the average speed so far: "about 40 s left".
+/// Nothing for the first moments, when a guess would only jump around.
+fn time_left(done: u64, total: u64, elapsed_secs: f64) -> Option<String> {
+    if done == 0 || done >= total || elapsed_secs < 1.5 {
+        return None;
+    }
+    let secs = (elapsed_secs * (total - done) as f64 / done as f64).ceil() as u64;
+    Some(match secs {
+        0..=4 => "a few seconds left".to_string(),
+        // Rounded so the number doesn't flicker every frame.
+        5..=59 => format!("about {} s left", secs.div_ceil(5) * 5),
+        60..=3599 => format!("about {} min left", (secs + 30) / 60),
+        _ => format!("about {} h {} min left", secs / 3600, secs % 3600 / 60),
+    })
 }
 
 /// A `nxm://skyrimspecialedition/mods/123/files/456?key=..&expires=..&user_id=..` link.
@@ -256,41 +304,9 @@ impl Client {
         links.into_iter().next().map(|l| l.uri).context("Nexus Mods didn't return a download link")
     }
 
-    /// Streams `url` into `dest`, reporting progress. Writes to a `.part` file first so a
-    /// half-finished download never looks like a real archive.
+    /// Streams `url` into `dest` with this client; see [`download`].
     pub fn download(&self, url: &str, dest: &Path, progress: &Arc<Progress>) -> Result<()> {
-        let mut resp = self.http.get(url).timeout(Duration::from_secs(3600)).send().context("Download failed to start")?;
-        if !resp.status().is_success() {
-            bail!("Download failed ({})", resp.status());
-        }
-        progress.total.store(resp.content_length().unwrap_or(0), Ordering::Relaxed);
-        let part = dest.with_extension(format!(
-            "{}.part",
-            dest.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()
-        ));
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file = std::fs::File::create(&part)?;
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            if progress.cancel.load(Ordering::Relaxed) {
-                drop(file);
-                let _ = std::fs::remove_file(&part);
-                bail!("Download cancelled");
-            }
-            let n = resp.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])?;
-            progress.done.fetch_add(n as u64, Ordering::Relaxed);
-        }
-        file.flush()?;
-        drop(file);
-        let _ = std::fs::remove_file(dest);
-        std::fs::rename(&part, dest)?;
-        Ok(())
+        download(&self.http, url, dest, progress)
     }
 
     /// Fetches an image (thumbnail) as raw bytes.
@@ -303,14 +319,15 @@ impl Client {
     }
 
     /// Searches Skyrim SE mods by name; an empty query lists the most endorsed mods.
-    pub fn search(&self, query: &str, offset: u64, count: u64) -> Result<SearchPage> {
+    /// `adult` lets mods marked 18+ into the results; without it they're left out.
+    pub fn search(&self, query: &str, offset: u64, count: u64, adult: bool) -> Result<SearchPage> {
         const QUERY: &str = "query Mods($filter: ModsFilter, $count: Int, $offset: Int, $sort: [ModsSort!]) { \
             mods(filter: $filter, count: $count, offset: $offset, sort: $sort) { totalCount \
-            nodes { modId name summary version author downloads endorsements thumbnailUrl } } }";
-        let mut filter = serde_json::json!({
-            "gameDomainName": { "value": GAME, "op": "EQUALS" },
-            "adultContent": { "value": false, "op": "EQUALS" },
-        });
+            nodes { modId name summary version author downloads endorsements thumbnailUrl adultContent } } }";
+        let mut filter = serde_json::json!({ "gameDomainName": { "value": GAME, "op": "EQUALS" } });
+        if !adult {
+            filter["adultContent"] = serde_json::json!({ "value": false, "op": "EQUALS" });
+        }
         let q = query.trim();
         if !q.is_empty() {
             filter["name"] = serde_json::json!({ "value": q, "op": "WILDCARD" });
@@ -466,6 +483,48 @@ impl Client {
         }
         Ok(out)
     }
+}
+
+/// A plain web client for downloads that don't go through the Nexus API.
+pub fn plain_http() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder().user_agent(USER_AGENT).timeout(Duration::from_secs(30)).build()?)
+}
+
+/// Streams `url` into `dest`, reporting progress. Writes to a `.part` file first so a
+/// half-finished download never looks like a real archive.
+pub fn download(http: &reqwest::blocking::Client, url: &str, dest: &Path, progress: &Arc<Progress>) -> Result<()> {
+    let mut resp = http.get(url).timeout(Duration::from_secs(3600)).send().context("Download failed to start")?;
+    if !resp.status().is_success() {
+        bail!("Download failed ({})", resp.status());
+    }
+    progress.begin(resp.content_length().unwrap_or(0));
+    let part = dest.with_extension(format!(
+        "{}.part",
+        dest.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default()
+    ));
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::File::create(&part)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if progress.cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            bail!("Download cancelled");
+        }
+        let n = resp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        progress.add(n as u64);
+    }
+    file.flush()?;
+    drop(file);
+    let _ = std::fs::remove_file(dest);
+    std::fs::rename(&part, dest)?;
+    Ok(())
 }
 
 /// The API hands names back HTML-escaped ("Saints &amp; Seducers").
@@ -630,11 +689,41 @@ mod tests {
     #[ignore]
     fn live_search() {
         let c = Client::new("").unwrap();
-        let page = c.search("", 0, 5).unwrap();
+        let page = c.search("", 0, 5, false).unwrap();
         assert!(page.total > 0, "no total");
         assert!(!page.mods.is_empty(), "no mods");
-        let page = c.search("skse", 0, 5).unwrap();
+        // 18+ mods only come back when asked for.
+        let safe = c.search("", 0, 50, false).unwrap();
+        assert!(safe.mods.iter().all(|m| !m.adult_content));
+        let all = c.search("", 0, 50, true).unwrap();
+        assert!(all.total > safe.total, "{} vs {}", all.total, safe.total);
+        assert!(all.mods.iter().any(|m| m.adult_content), "no 18+ mods among the most endorsed");
+        let page = c.search("skse", 0, 5, false).unwrap();
         assert!(page.mods.iter().any(|m| m.name.to_ascii_lowercase().contains("skse")));
+    }
+
+    #[test]
+    fn progress_text() {
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(percent_text(45 * MB, 100 * MB), "45%");
+        // Rounds down, and only says 100% when it's all there.
+        assert_eq!(percent_text(100 * MB - 1, 100 * MB), "99%");
+        assert_eq!(percent_text(100 * MB, 100 * MB), "100%");
+        // 10 MB in 2 s → 90 MB more takes 18 s.
+        assert_eq!(time_left(10 * MB, 100 * MB, 2.0).as_deref(), Some("about 20 s left"));
+        assert_eq!(time_left(10 * MB, 1000 * MB, 2.0).as_deref(), Some("about 3 min left"));
+        assert_eq!(time_left(1 * MB, 10_000 * MB, 2.0).as_deref(), Some("about 5 h 33 min left"));
+        assert_eq!(time_left(99 * MB, 100 * MB, 60.0).as_deref(), Some("a few seconds left"));
+        // Too early to say, nothing downloaded yet, or already done.
+        assert_eq!(time_left(10 * MB, 100 * MB, 0.5), None);
+        assert_eq!(time_left(0, 100 * MB, 5.0), None);
+        assert_eq!(time_left(100 * MB, 100 * MB, 5.0), None);
+
+        let p = Progress::default();
+        assert_eq!(p.status(), None);
+        p.begin(200);
+        p.add(50);
+        assert_eq!(p.status(), Some(("25%".to_string(), None)));
     }
 
     #[test]

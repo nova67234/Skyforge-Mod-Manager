@@ -3,6 +3,8 @@
 mod app;
 mod archive;
 mod crash;
+mod fnis;
+mod fomod;
 mod game;
 mod gpu;
 mod ipc;
@@ -10,6 +12,7 @@ mod liquid_glass;
 mod mods;
 mod needs;
 mod nexus;
+mod skse;
 mod theme;
 mod widgets;
 

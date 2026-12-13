@@ -1,4 +1,6 @@
 use crate::crash;
+use crate::fnis;
+use crate::fomod;
 use crate::game::{self, Game, Plugin, PluginKind};
 use crate::gpu::{self, GpuInfo};
 use crate::ipc;
@@ -6,6 +8,7 @@ use crate::liquid_glass;
 use crate::mods::{self, DeployReport, Library, Mod, NexusRef, Paths};
 use crate::needs::{self, Needs};
 use crate::nexus::{self, FileInfo, NxmLink, Requirements, SearchMod, SearchPage};
+use crate::skse;
 use crate::theme::{self, Palette, icon};
 use crate::widgets::{self as w, PillStyle};
 use egui::{Align, Align2, Color32, Frame, Layout, Margin, RichText, Ui, vec2};
@@ -15,7 +18,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-const SKSE_URL: &str = "https://skse.silverlock.org/";
 const NEXUS_URL: &str = nexus::SITE_URL;
 const MAX_FULL_PLUGINS: usize = 254;
 const MAX_LIGHT_PLUGINS: usize = 4096;
@@ -32,6 +34,12 @@ struct Settings {
     /// Timestamp of the newest crash report the user has already looked at.
     #[serde(default)]
     crash_seen: u64,
+    /// The user has said they're 18 or older. Asked once, the first time 18+ is switched on.
+    #[serde(default)]
+    age_confirmed: bool,
+    /// Browse includes mods marked 18+ on Nexus Mods. Only ever on once `age_confirmed` is.
+    #[serde(default)]
+    show_adult: bool,
 }
 
 impl Settings {
@@ -66,6 +74,12 @@ enum Page {
 
 enum Msg {
     Installed(Result<Mod, String>),
+    /// FNIS has finished (or failed) rebuilding the animation files.
+    AnimationsDone(Result<fnis::Outcome, String>),
+    /// The archive being installed has its own installer with questions to answer.
+    Choose(Box<mods::Prepared>),
+    /// A picture for one of the installer's options, by its path in the archive.
+    OptionImage(String, Option<egui::ColorImage>),
     Deployed(Result<(DeployReport, Vec<Plugin>), String>),
     Restored(Result<(), String>),
     /// Arguments handed over by a second copy of the app (nxm links, opened files).
@@ -76,6 +90,9 @@ enum Msg {
     FilesFetched { mod_id: u64, name: String, version: String, replaces: Option<String>, force_pick: bool, result: Result<Vec<FileInfo>, String> },
     DownloadNamed(u64, String),
     Downloaded { id: u64, result: Result<Pending, String> },
+    /// The SKSE for this game version: downloaded and checked, or `None` when it's only on
+    /// Nexus Mods and this account can't be handed the file directly.
+    SkseFetched { id: u64, result: Result<Option<Pending>, String> },
     /// Latest version on Nexus for every mod installed from there: (mod_id, version).
     UpdatesChecked(Vec<(u64, String)>),
     /// Requirements for the mods asked about; a failure frees them to be asked again.
@@ -104,6 +121,33 @@ fn move_item<T>(list: &mut Vec<T>, from: usize, before: usize) {
     if from != to {
         let item = list.remove(from);
         list.insert(to, item);
+    }
+}
+
+/// How likely a file on SKSE's Nexus page is the build for this game: one that names the
+/// game version comes first, then one carrying the SKSE version the site gave, then main
+/// files. Lower is likelier; the archive's contents have the final say.
+fn skse_file_rank(f: &FileInfo, game: &str, build: &str) -> u8 {
+    let text = format!("{} {} {}", f.name, f.file_name, f.description.as_deref().unwrap_or_default()).to_ascii_lowercase();
+    let padded: Vec<String> = build.split('.').enumerate().map(|(i, p)| if i == 0 { p.to_string() } else { format!("{p:0>2}") }).collect();
+    if text.contains(game) || text.contains(&game.replace('.', "_")) {
+        0
+    } else if f.version == build || text.contains(build) || text.contains(&padded.join("_")) {
+        1
+    } else if f.is_main() {
+        2
+    } else {
+        3
+    }
+}
+
+/// "2,103 animations from 14 mods are ready"
+fn animations_summary(o: &fnis::Outcome) -> String {
+    let mods = if o.mods == 1 { "1 mod".to_string() } else { format!("{} mods", o.mods) };
+    match o.animations {
+        0 => format!("Animations are up to date — no animation mods found yet ({mods} checked)"),
+        1 => format!("1 animation from {mods} is ready"),
+        n => format!("{} animations from {mods} are ready", nexus::compact_count(n)),
     }
 }
 
@@ -174,6 +218,64 @@ struct Download {
     file_id: u64,
     name: String,
     progress: Arc<nexus::Progress>,
+}
+
+/// The Animations sheet: FNIS's options in plain words, and how its last run went.
+struct Animations {
+    patches: Vec<fnis::Patch>,
+    /// Ids of the options switched on.
+    chosen: HashSet<String>,
+    /// How the run started from this sheet ended, once it has.
+    result: Option<Result<fnis::Outcome, String>>,
+}
+
+/// A mod's own installer, part-way through: the questions it asks and the answers so far.
+struct Wizard {
+    prepared: mods::Prepared,
+    base: PathBuf,
+    config: fomod::Config,
+    env: fomod::Env,
+    choices: fomod::Choices,
+    /// The step on screen, and the ones gone through to get here (for Back).
+    step: usize,
+    back: Vec<usize>,
+    /// The option whose description and picture are showing: (group, option).
+    focus: (usize, usize),
+    /// Option pictures by their path in the archive. `None` while loading, or if unreadable.
+    images: HashMap<String, Option<egui::TextureHandle>>,
+}
+
+impl Wizard {
+    /// `None` when the installer has nothing to ask.
+    fn new(mut prepared: mods::Prepared, env: fomod::Env) -> Result<Self, mods::Prepared> {
+        let Some(installer) = prepared.installer.take() else { return Err(prepared) };
+        let mut choices = fomod::Choices::default();
+        let Some(step) = installer.config.next_step(0, &choices, &env) else {
+            prepared.installer = Some(installer);
+            return Err(prepared);
+        };
+        installer.config.prepare_step(step, &mut choices, &env);
+        let mut wz = Self { prepared, base: installer.base, config: installer.config, env, choices, step, back: Vec::new(), focus: (0, 0), images: HashMap::new() };
+        wz.focus_first();
+        Ok(wz)
+    }
+
+    /// Shows the first picked option of the step (or just the first) in the detail pane.
+    fn focus_first(&mut self) {
+        let groups = &self.config.steps[self.step].groups;
+        self.focus = groups
+            .iter()
+            .enumerate()
+            .flat_map(|(g, group)| (0..group.options.len()).map(move |o| (g, o)))
+            .find(|&(g, o)| self.choices.picked(self.step, g, o))
+            .unwrap_or((0, 0));
+    }
+
+    fn go_to(&mut self, step: usize) {
+        self.step = step;
+        self.config.prepare_step(step, &mut self.choices, &self.env);
+        self.focus_first();
+    }
 }
 
 /// "Which file do you want?" — shown when a mod has more than one main file.
@@ -252,6 +354,25 @@ enum Provider<'a> {
     Nobody,
 }
 
+/// Whether a Library mod carries the script extender — and, when the game's version is
+/// known, the build of it made for that version.
+fn carries_skse(m: &Mod, game_version: Option<&str>) -> bool {
+    m.root_files.iter().any(|f| f.eq_ignore_ascii_case("skse64_loader.exe"))
+        && match game_version.and_then(skse::game_triple) {
+            Some(game) => skse::archive_games(&m.root_files).iter().any(|g| skse::game_triple(g) == Some(game)),
+            None => true,
+        }
+}
+
+/// A Library mod that would provide something but is switched off — as long as no
+/// switched-on mod already provides it. Turning it back on beats installing it again.
+fn switched_off<'a>(mods: &'a [Mod], provides: impl Fn(&Mod) -> bool) -> Option<&'a Mod> {
+    if mods.iter().any(|m| m.enabled && provides(m)) {
+        return None;
+    }
+    mods.iter().find(|m| !m.enabled && provides(m))
+}
+
 fn push_unique(items: &mut Vec<String>, s: String) {
     if !items.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
         items.push(s);
@@ -291,6 +412,8 @@ enum Busy {
     Installing(String),
     Applying,
     Restoring,
+    /// FNIS is rebuilding the animation files.
+    Animations,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -319,15 +442,31 @@ pub struct App {
     pending_installs: VecDeque<Pending>,
     /// The install currently running, so its details can be applied when it finishes.
     installing: Option<Pending>,
+    /// How far the archive being installed has been unpacked.
+    install_progress: Option<Arc<nexus::Progress>>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     toast: Option<Toast>,
     confirm_remove: Option<String>,
     confirm_restore: bool,
+    /// The "are you 18 or older?" question is open.
+    confirm_age: bool,
     last_report: Option<DeployReport>,
     show_core: bool,
     /// A Library or Load Order row being dragged to a new spot.
     drag: Option<Drag>,
+    /// Load Order rows can be dragged. Off by default so a press on a row's switch is
+    /// never taken for the start of a drag.
+    reorder: bool,
+    /// The same for Library rows.
+    reorder_library: bool,
+    /// SKSE's loader and a crash logger are in the game folder. Read when the folder
+    /// settles rather than every frame: applying mods empties and refills it, and a
+    /// notice that came and went with that would shove the list around.
+    skse_ready: bool,
+    logger_ready: bool,
+    /// FNIS's generator is in the game folder, so animations can be updated from here.
+    fnis_ready: bool,
     gpu: Option<GpuInfo>,
     /// DLSS runtimes found in the game folder; refreshed whenever the game folder changes.
     runtimes: Vec<gpu::Runtime>,
@@ -346,6 +485,10 @@ pub struct App {
     /// Mods whose file list is being fetched.
     fetching_files: HashSet<u64>,
     file_pick: Option<FilePick>,
+    /// The installer of the mod being installed, while it waits for answers.
+    wizard: Option<Wizard>,
+    /// The Animations (FNIS) sheet, while it's open.
+    animations: Option<Animations>,
     browse: Browse,
     /// Mod previews by Nexus mod id, shared by Browse and the Library.
     /// `None` while loading or when the image couldn't be fetched.
@@ -407,14 +550,21 @@ impl App {
             apply_failed: false,
             pending_installs: VecDeque::new(),
             installing: None,
+            install_progress: None,
             tx,
             rx,
             toast: None,
             confirm_remove: None,
             confirm_restore: false,
+            confirm_age: false,
             last_report: None,
             show_core: false,
             drag: None,
+            reorder: false,
+            reorder_library: false,
+            skse_ready: false,
+            logger_ready: false,
+            fnis_ready: false,
             gpu: gpu::detect(),
             runtimes: game.as_ref().map(gpu::installed_runtimes).unwrap_or_default(),
             game,
@@ -428,6 +578,8 @@ impl App {
             next_download: 1,
             fetching_files: HashSet::new(),
             file_pick: None,
+            wizard: None,
+            animations: None,
             browse: Browse::default(),
             thumbs: HashMap::new(),
             latest_versions: HashMap::new(),
@@ -444,6 +596,7 @@ impl App {
         app.request_library_thumbs(&cc.egui_ctx);
         app.refresh_crash();
         app.refresh_game_version();
+        app.refresh_runtimes();
         app.refresh_needs();
         if let Some(key) = app.settings.nexus_key.clone() {
             app.connect(&cc.egui_ctx, &key, false);
@@ -454,6 +607,9 @@ impl App {
 
     fn refresh_runtimes(&mut self) {
         self.runtimes = self.game.as_ref().map(gpu::installed_runtimes).unwrap_or_default();
+        self.skse_ready = self.game.as_ref().is_some_and(|g| g.skse().is_some());
+        self.logger_ready = self.game.as_ref().is_some_and(|g| crash::logger_installed(&g.data_dir()));
+        self.fnis_ready = self.game.as_ref().is_some_and(fnis::installed);
     }
 
     fn refresh_game_version(&mut self) {
@@ -472,10 +628,38 @@ impl App {
 
     /// The script extender is in place, or an enabled mod will put it there.
     fn skse_available(&self) -> bool {
-        self.game.as_ref().is_some_and(|g| g.skse().is_some())
-            || self.library.mods.iter().any(|m| {
-                m.enabled && m.root_files.iter().any(|f| f.eq_ignore_ascii_case("skse64_loader.exe"))
-            })
+        self.skse_ready || self.library.mods.iter().any(|m| m.enabled && carries_skse(m, self.game_version.as_deref()))
+    }
+
+    /// SKSE for this game is in the Library but switched off.
+    fn skse_off(&self) -> Option<&Mod> {
+        if self.skse_available() {
+            return None;
+        }
+        switched_off(&self.library.mods, |m| carries_skse(m, self.game_version.as_deref()))
+    }
+
+    /// Address Library for this game is in the Library but switched off.
+    fn address_library_off(&self) -> Option<&Mod> {
+        if self.address_library_available() {
+            return None;
+        }
+        let file = needs::versionlib_for(self.game_version.as_ref()?);
+        switched_off(&self.library.mods, |m| self.needs.get(&m.id).is_some_and(|n| n.versionlibs.contains(&file)))
+    }
+
+    /// A mod installed from this Nexus page is in the Library but switched off.
+    fn nexus_mod_off(&self, mod_id: u64) -> Option<&Mod> {
+        switched_off(&self.library.mods, |m| m.nexus.as_ref().is_some_and(|n| n.mod_id == mod_id))
+    }
+
+    /// Switches a Library mod back on and says so. True when there was one to switch on,
+    /// so the caller knows not to download it again.
+    fn turn_back_on(&mut self, ctx: &egui::Context, off: Option<String>) -> bool {
+        let Some(name) = off else { return false };
+        self.enable_mods(std::slice::from_ref(&name));
+        self.toast(ctx, ToastKind::Success, format!("{name} was already installed — turned it back on"));
+        true
     }
 
     /// Address Library's offsets file for this game version is in place, or on its way there.
@@ -537,12 +721,20 @@ impl App {
     /// Everything this mod needs that no enabled mod (or the game) provides.
     fn missing_for(&self, m: &Mod) -> Missing {
         let Some(n) = self.needs.get(&m.id) else { return Missing::default() };
-        let mut missing = Missing {
-            skse: n.skse && !self.skse_available(),
-            address_library: n.address_library && !self.address_library_available(),
-            outdated: self.outdated_for(m),
-            ..Missing::default()
-        };
+        let mut missing = Missing { outdated: self.outdated_for(m), ..Missing::default() };
+        // Something that's in the Library but switched off wants turning on, not installing.
+        if n.skse && !self.skse_available() {
+            match self.skse_off() {
+                Some(o) => push_unique(&mut missing.off, o.name.clone()),
+                None => missing.skse = true,
+            }
+        }
+        if n.address_library && !self.address_library_available() {
+            match self.address_library_off() {
+                Some(o) => push_unique(&mut missing.off, o.name.clone()),
+                None => missing.address_library = true,
+            }
+        }
         for master in &n.masters {
             match self.provider_of(master) {
                 Provider::Game => {}
@@ -576,6 +768,7 @@ impl App {
             match msg {
                 Msg::Installed(Ok(mut m)) => {
                     self.busy = None;
+                    self.install_progress = None;
                     let meta = self.installing.take();
                     let mut updated = false;
                     if let Some(meta) = &meta {
@@ -615,8 +808,62 @@ impl App {
                     };
                     self.toast(ctx, ToastKind::Success, text);
                 }
+                Msg::AnimationsDone(result) => {
+                    self.busy = None;
+                    if result.is_ok() {
+                        // What FNIS generated lives in the Library as a mod of its own, so it's
+                        // applied, switched off and removed like everything else.
+                        match mods::adopt(&self.paths, fnis::OUTPUT_ID, fnis::OUTPUT_NAME, "Generated by FNIS") {
+                            Ok(mut m) => {
+                                match self.library.mods.iter().position(|x| x.id == fnis::OUTPUT_ID) {
+                                    Some(i) => {
+                                        m.enabled = self.library.mods[i].enabled;
+                                        self.library.mods[i] = m;
+                                    }
+                                    // Last in the list, so its files win over the ones they replace.
+                                    None => self.library.mods.push(m),
+                                }
+                                let _ = self.library.save(&self.paths);
+                                self.needs_apply = true;
+                                self.refresh_needs();
+                            }
+                            Err(e) => self.toast(ctx, ToastKind::Error, e.to_string()),
+                        }
+                    }
+                    match &mut self.animations {
+                        Some(sheet) => sheet.result = Some(result),
+                        None => match result {
+                            Ok(o) => self.toast(ctx, ToastKind::Success, animations_summary(&o)),
+                            Err(e) => self.toast(ctx, ToastKind::Error, e),
+                        },
+                    }
+                }
+                Msg::Choose(prepared) => match Wizard::new(*prepared, self.fomod_env()) {
+                    // Unpacked; what's left waits on the user's answers.
+                    Ok(wz) => {
+                        self.install_progress = None;
+                        self.wizard = Some(wz);
+                    }
+                    // Nothing to ask after all: install the files its installer always
+                    // brings, or failing that the archive as it comes.
+                    Err(mut prepared) => {
+                        let env = self.fomod_env();
+                        let picked = prepared.installer.take().and_then(|i| {
+                            let plan = i.config.plan(&fomod::Choices::default(), &env);
+                            (!plan.is_empty()).then_some((i.base, i.config, plan))
+                        });
+                        self.finish_install(ctx, prepared, picked);
+                    }
+                },
+                Msg::OptionImage(path, image) => {
+                    if let Some(wz) = &mut self.wizard {
+                        let tex = image.map(|img| ctx.load_texture(format!("option-{path}"), img, egui::TextureOptions::LINEAR));
+                        wz.images.insert(path, tex);
+                    }
+                }
                 Msg::Installed(Err(e)) => {
                     self.busy = None;
+                    self.install_progress = None;
                     // Keep the downloaded archive so a failed install can be retried by hand.
                     let meta = self.installing.take();
                     let e = match meta.filter(|m| m.cleanup) {
@@ -740,6 +987,24 @@ impl App {
                         Err(e) => self.toast(ctx, ToastKind::Error, e),
                     }
                 }
+                Msg::SkseFetched { id, result } => {
+                    self.downloads.retain(|d| d.id != id);
+                    let game = self.game_version.as_deref().map(skse::short_version).unwrap_or_default();
+                    match result {
+                        Ok(Some(pending)) => self.pending_installs.push_back(pending),
+                        Ok(None) if self.nexus_user.is_none() => {
+                            self.page = Page::Settings;
+                            let text = format!("SKSE for game version {game} is on Nexus Mods. Connect your account here, then install SKSE again.");
+                            self.toast(ctx, ToastKind::Error, text);
+                        }
+                        Ok(None) => {
+                            ctx.open_url(egui::OpenUrl::new_tab(skse::NEXUS_FILES_URL));
+                            let text = format!("On the page that just opened, press “Mod Manager Download” on the SKSE for game version {game} — it installs here.");
+                            self.toast(ctx, ToastKind::Success, text);
+                        }
+                        Err(e) => self.toast(ctx, ToastKind::Error, e),
+                    }
+                }
                 Msg::UpdatesChecked(latest) => {
                     self.latest_versions = latest.into_iter().collect();
                     let n = self.library.mods.iter().filter(|m| self.update_for(m).is_some()).count();
@@ -758,6 +1023,7 @@ impl App {
                     self.busy = None;
                     self.apply_failed = true;
                     self.needs_apply = false;
+                    self.refresh_runtimes();
                     self.toast(ctx, ToastKind::Error, format!("Couldn't apply mods: {e}"));
                 }
                 Msg::Restored(Ok(())) => {
@@ -802,14 +1068,20 @@ impl App {
             let ctx = ctx.clone();
             let loose = mods::is_loose_file(&path);
             let into = self.game.as_ref().and_then(|g| gpu::runtime_home(g, &name));
+            let progress = Arc::new(nexus::Progress::default());
+            self.install_progress = Some(progress.clone());
             std::thread::spawn(move || {
-                let r = if loose {
-                    mods::install_file(&paths, &path, into.as_deref())
+                let msg = if loose {
+                    Msg::Installed(mods::install_file(&paths, &path, into.as_deref()).map_err(|e| e.to_string()))
                 } else {
-                    mods::install(&paths, &path)
-                }
-                .map_err(|e| e.to_string());
-                let _ = tx.send(Msg::Installed(r));
+                    match mods::prepare(&paths, &path, Some(&progress)) {
+                        // A mod with its own installer waits for the user's answers.
+                        Ok(prepared) if prepared.installer.is_some() => Msg::Choose(Box::new(prepared)),
+                        Ok(prepared) => Msg::Installed(mods::finish(&paths, prepared, None).map_err(|e| e.to_string())),
+                        Err(e) => Msg::Installed(Err(e.to_string())),
+                    }
+                };
+                let _ = tx.send(msg);
                 ctx.request_repaint();
             });
             return;
@@ -831,6 +1103,400 @@ impl App {
         }
     }
 
+    /// What a mod's installer may ask about: the plugins in the game folder and in
+    /// switched-on Library mods, and the game's version.
+    fn fomod_env(&self) -> fomod::Env {
+        let mut plugins: HashMap<String, bool> = self.plugins.iter().map(|p| (p.name.to_ascii_lowercase(), p.enabled)).collect();
+        for m in self.library.mods.iter().filter(|m| m.enabled) {
+            for p in &m.plugins {
+                plugins.entry(p.to_ascii_lowercase()).or_insert(true);
+            }
+        }
+        fomod::Env { plugins, game_version: self.game_version.clone() }
+    }
+
+    /// Finishes an install off the UI thread, with the files picked in the mod's installer
+    /// (and the folder they're in) when there was one.
+    fn finish_install(&mut self, ctx: &egui::Context, prepared: mods::Prepared, picked: Option<(PathBuf, fomod::Config, Vec<fomod::FileItem>)>) {
+        let tx = self.tx.clone();
+        let paths = self.paths.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut prepared = prepared;
+            let plan = picked.map(|(base, config, plan)| {
+                prepared.installer = Some(mods::Installer { base, config });
+                plan
+            });
+            let r = mods::finish(&paths, prepared, plan.as_deref()).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Installed(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Backs out of a mod's installer: nothing is installed.
+    fn cancel_wizard(&mut self, ctx: &egui::Context, wz: Wizard) {
+        wz.prepared.discard();
+        self.busy = None;
+        let text = match self.installing.take().filter(|m| m.cleanup) {
+            Some(m) => format!("Install cancelled — the download was kept at {}", m.path.display()),
+            None => "Install cancelled".to_string(),
+        };
+        self.toast(ctx, ToastKind::Success, text);
+    }
+
+    /// The mod's own installer: one page of options at a time, with each option's
+    /// description and picture alongside.
+    fn wizard_sheet(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(mut wz) = self.wizard.take() else { return };
+        enum Outcome {
+            Stay,
+            Cancel,
+            Install,
+        }
+        let mut outcome = Outcome::Stay;
+        let step = wz.step;
+        let problem = wz.config.step_problem(step, &wz.choices);
+        let next = wz.config.next_step(step + 1, &wz.choices, &wz.env);
+        let title = if wz.config.name.is_empty() { wz.prepared.name.clone() } else { wz.config.name.clone() };
+
+        // The picture for the option in focus, fetched from the unpacked archive on first need.
+        let (fg, fo) = wz.focus;
+        let focused = wz.config.steps[step].groups.get(fg).and_then(|g| g.options.get(fo)).cloned();
+        let image_path = focused.as_ref().and_then(|o| o.image.clone());
+        if let Some(path) = &image_path
+            && !wz.images.contains_key(path)
+        {
+            wz.images.insert(path.clone(), None);
+            let (tx, ctx2, base, path) = (self.tx.clone(), ctx.clone(), wz.base.clone(), path.clone());
+            std::thread::spawn(move || {
+                let image = fomod::locate(&base, &path).and_then(|file| image::open(file).ok()).map(|img| {
+                    let img = img.thumbnail(760, 520).to_rgba8();
+                    let (w, h) = img.dimensions();
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img.into_raw())
+                });
+                let _ = tx.send(Msg::OptionImage(path, image));
+                ctx2.request_repaint();
+            });
+        }
+        let texture = image_path.as_ref().and_then(|path| wz.images.get(path).cloned().flatten());
+
+        let mut clicked: Option<(usize, usize)> = None;
+        let mut hovered: Option<(usize, usize)> = None;
+        egui::Modal::new(egui::Id::new("mod-installer"))
+            .frame(w::card_frame(p).inner_margin(Margin::same(22)))
+            .show(ctx, |ui| {
+                ui.set_width(780.0);
+                ui.add(egui::Label::new(RichText::new(&title).font(egui::FontId::new(17.0, theme::bold()))).truncate());
+                ui.add_space(2.0);
+                let step_name = &wz.config.steps[step].name;
+                ui.label(w::secondary(if step_name.is_empty() { "Choose what to install" } else { step_name }, p));
+                ui.add_space(14.0);
+
+                ui.horizontal_top(|ui| {
+                    // Left: the options, group by group.
+                    ui.allocate_ui_with_layout(vec2(370.0, 430.0), Layout::top_down(Align::Min), |ui| {
+                        egui::ScrollArea::vertical().id_salt(("installer-options", step)).auto_shrink([false, false]).show(ui, |ui| {
+                            ui.set_width(ui.available_width() - 12.0);
+                            for (gi, group) in wz.config.steps[step].groups.iter().enumerate() {
+                                if gi > 0 {
+                                    ui.add_space(14.0);
+                                }
+                                ui.label(w::section(&group.name.to_uppercase(), p));
+                                ui.label(w::secondary(group.kind.hint(), p));
+                                ui.add_space(4.0);
+                                for (oi, opt) in group.options.iter().enumerate() {
+                                    let picked = wz.choices.picked(step, gi, oi);
+                                    let kind = wz.config.option_type(step, gi, oi, &wz.choices, &wz.env);
+                                    let can_change = wz.config.can_change(step, gi, oi, &wz.choices, &wz.env);
+                                    let label = RichText::new(&opt.name).color(if (gi, oi) == wz.focus { p.accent } else { p.text });
+                                    let resp = ui
+                                        .add_enabled_ui(can_change, |ui| {
+                                            if group.kind.single() {
+                                                ui.radio(picked, label)
+                                            } else {
+                                                let mut on = picked;
+                                                ui.checkbox(&mut on, label)
+                                            }
+                                        })
+                                        .inner;
+                                    if resp.clicked() {
+                                        clicked = Some((gi, oi));
+                                    }
+                                    if resp.contains_pointer() {
+                                        hovered = Some((gi, oi));
+                                    }
+                                    match kind {
+                                        fomod::OptType::NotUsable => {
+                                            resp.on_disabled_hover_text("Not available with what you have installed");
+                                        }
+                                        fomod::OptType::Required => {
+                                            resp.on_disabled_hover_text("Always installed");
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(16.0);
+                    // Right: what the option in focus is, and what it looks like.
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 430.0), Layout::top_down(Align::Min), |ui| {
+                        egui::ScrollArea::vertical().id_salt("installer-detail").auto_shrink([false, false]).show(ui, |ui| {
+                            ui.set_width(ui.available_width() - 12.0);
+                            if let Some(tex) = &texture {
+                                ui.add(egui::Image::from_texture(tex).max_size(vec2(ui.available_width(), 260.0)).corner_radius(8.0));
+                                ui.add_space(10.0);
+                            } else if image_path.is_some() && !wz.images.get(image_path.as_ref().unwrap()).is_some_and(|t| t.is_none()) {
+                                w::spinner(ui, p.accent);
+                            }
+                            if let Some(opt) = &focused {
+                                ui.label(w::title(&opt.name));
+                                ui.add_space(4.0);
+                                if opt.description.is_empty() {
+                                    ui.label(w::secondary("No description.", p));
+                                } else {
+                                    ui.label(RichText::new(&opt.description).size(13.0).color(p.text_secondary));
+                                }
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if w::pill(ui, None, "Cancel", PillStyle::Ghost).clicked() {
+                        outcome = Outcome::Cancel;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(problem.is_none(), |ui| {
+                            let label = if next.is_some() { "Next" } else { "Install" };
+                            if w::pill(ui, None, label, PillStyle::Primary).clicked() {
+                                match next {
+                                    Some(n) => {
+                                        wz.back.push(step);
+                                        wz.go_to(n);
+                                    }
+                                    None => outcome = Outcome::Install,
+                                }
+                            }
+                        });
+                        if !wz.back.is_empty() && w::pill(ui, None, "Back", PillStyle::Secondary).clicked() {
+                            let prev = wz.back.pop().unwrap_or(step);
+                            wz.go_to(prev);
+                        }
+                        if let Some(text) = &problem {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(text).size(12.5).color(p.orange));
+                        }
+                    });
+                });
+            });
+
+        // Clicks apply only if the step on screen is still the one they were made on.
+        if wz.step == step {
+            if let Some((g, o)) = clicked {
+                wz.config.click(step, g, o, &mut wz.choices, &wz.env);
+                wz.focus = (g, o);
+            } else if let Some(h) = hovered {
+                wz.focus = h;
+            }
+        }
+        match outcome {
+            Outcome::Stay => self.wizard = Some(wz),
+            Outcome::Cancel => self.cancel_wizard(ctx, wz),
+            Outcome::Install => {
+                let plan = wz.config.plan(&wz.choices, &wz.env);
+                self.finish_install(ctx, wz.prepared, Some((wz.base, wz.config, plan)));
+            }
+        }
+    }
+
+    /// Opens the Animations sheet with FNIS's options as they were last left.
+    fn open_animations(&mut self) {
+        let Some(game) = &self.game else { return };
+        let tool = fnis::tool_dir(game);
+        let patches = fnis::patches(&tool);
+        let chosen = fnis::chosen(&tool).into_iter().filter(|id| patches.iter().any(|p| &p.id == id && p.available)).collect();
+        self.animations = Some(Animations { patches, chosen, result: None });
+    }
+
+    /// Runs FNIS in the background with the options picked in the sheet.
+    fn update_animations(&mut self, ctx: &egui::Context) {
+        let (Some(game), Some(sheet)) = (self.game.clone(), &mut self.animations) else { return };
+        if self.busy.is_some() || self.needs_apply {
+            return;
+        }
+        sheet.result = None;
+        // In the order FNIS lists them.
+        let ids: Vec<String> = sheet.patches.iter().filter(|p| sheet.chosen.contains(&p.id)).map(|p| p.id.clone()).collect();
+        self.busy = Some(Busy::Animations);
+        let output = self.paths.mod_dir(fnis::OUTPUT_ID);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = fnis::run(&game, &output, &ids).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::AnimationsDone(r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The Animations sheet: what FNIS is for, its options, one button to run it, and how
+    /// the run went.
+    fn animations_sheet(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(sheet) = &self.animations else { return };
+        let running = matches!(self.busy, Some(Busy::Animations));
+        // Mods are being installed or applied: FNIS has to wait for the game folder to settle.
+        let waiting = !running && (self.busy.is_some() || self.needs_apply);
+        let patches = sheet.patches.clone();
+        let mut chosen = sheet.chosen.clone();
+        let result = sheet.result.clone();
+        let (mut close, mut run) = (false, false);
+
+        let modal = egui::Modal::new(egui::Id::new("animations"))
+            .frame(w::card_frame(p).inner_margin(Margin::same(22)))
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new("Animations").font(egui::FontId::new(17.0, theme::bold())));
+                ui.add_space(4.0);
+                ui.label(w::secondary(
+                    "Mods that add animations only work once FNIS has built them into the game. Press Update after you add, remove or switch any mod with animations.",
+                    p,
+                ));
+                ui.add_space(14.0);
+
+                egui::ScrollArea::vertical().max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
+                    let mut section = |ui: &mut Ui, title: &str, for_mod: bool| {
+                        let rows: Vec<&fnis::Patch> = patches.iter().filter(|x| x.for_mod == for_mod).collect();
+                        if rows.is_empty() {
+                            return;
+                        }
+                        ui.label(w::section(title, p));
+                        ui.add_space(6.0);
+                        w::grouped(ui, |ui| {
+                            for (i, patch) in rows.iter().enumerate() {
+                                w::row(ui, |ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let mut on = chosen.contains(&patch.id);
+                                        // The run uses the options as they were when it started.
+                                        ui.add_enabled_ui(patch.available && !running, |ui| {
+                                            if ui.push_id(&patch.id, |ui| w::toggle(ui, &mut on)).inner.changed() {
+                                                if on {
+                                                    chosen.insert(patch.id.clone());
+                                                } else {
+                                                    chosen.remove(&patch.id);
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(8.0);
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            ui.vertical(|ui| {
+                                                let color = if patch.available { p.text } else { p.text_tertiary };
+                                                ui.label(w::title(&patch.title).color(color));
+                                                ui.label(w::secondary(&patch.detail, p));
+                                            });
+                                        });
+                                    });
+                                });
+                                if i + 1 < rows.len() {
+                                    w::hairline(ui);
+                                }
+                            }
+                        });
+                        ui.add_space(14.0);
+                    };
+                    section(ui, "OPTIONS", false);
+                    section(ui, "FIXES FOR PARTICULAR MODS", true);
+
+                    // How the last run went.
+                    if running {
+                        ui.horizontal(|ui| {
+                            w::spinner(ui, p.accent);
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("Building animations…").color(p.text));
+                                ui.label(w::secondary("If a FNIS window opens, it has something to tell you — read it, then close it to carry on.", p));
+                            });
+                        });
+                    }
+                    match &result {
+                        Some(Ok(o)) => {
+                            ui.horizontal(|ui| {
+                                w::dot(ui, p.green);
+                                ui.label(RichText::new(animations_summary(o)).color(p.text));
+                            });
+                            for warning in &o.warnings {
+                                ui.add_space(4.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.label(w::icon(icon::WARNING, 13.0, p.orange));
+                                    ui.label(RichText::new(warning).size(12.5).color(p.orange));
+                                });
+                            }
+                            ui.add_space(4.0);
+                            ui.label(w::secondary("The result is in your Library as “FNIS Output” and is being applied to the game.", p));
+                        }
+                        Some(Err(e)) => {
+                            ui.horizontal_top(|ui| {
+                                w::dot(ui, p.red);
+                                ui.label(RichText::new(e).color(p.red));
+                            });
+                        }
+                        None => {}
+                    }
+                });
+
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if w::pill(ui, None, "Close", PillStyle::Ghost).clicked() {
+                        close = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(!running && !waiting, |ui| {
+                            let label = if result.as_ref().is_some_and(|r| r.is_ok()) { "Update again" } else { "Update animations" };
+                            if w::pill(ui, Some(icon::REFRESH), label, PillStyle::Primary).clicked() {
+                                run = true;
+                            }
+                        });
+                        if waiting {
+                            ui.add_space(6.0);
+                            ui.label(w::secondary("Waiting for your mods to finish applying…", p));
+                        }
+                    });
+                });
+            });
+
+        if let Some(sheet) = &mut self.animations {
+            sheet.chosen = chosen;
+        }
+        if run {
+            self.update_animations(ctx);
+        }
+        if close || modal.should_close() {
+            self.animations = None;
+        }
+    }
+
+    /// Installs a Library mod again over itself, keeping its place and its switch. A mod
+    /// from Nexus asks which of its files to fetch (so another version can be chosen);
+    /// anything else is put in again from the archive or folder it first came from.
+    fn reinstall(&mut self, ctx: &egui::Context, id: &str) {
+        let Some(m) = self.library.mods.iter().find(|m| m.id == id).cloned() else { return };
+        if let Some(n) = &m.nexus {
+            if self.nexus.is_none() {
+                self.toast(ctx, ToastKind::Error, "Connect your Nexus Mods account to reinstall this mod");
+                return;
+            }
+            self.install_from_nexus(ctx, n.mod_id, &m.name, &n.version, Some(m.id.clone()), true);
+            return;
+        }
+        let source = PathBuf::from(&m.source);
+        if m.source.is_empty() || !source.exists() {
+            self.toast(ctx, ToastKind::Error, format!("The file {} was installed from isn't there any more — add it again to reinstall", m.name));
+            return;
+        }
+        self.pending_installs.push_back(Pending { path: source, name: Some(m.name.clone()), nexus: None, replaces: Some(m.id.clone()), cleanup: false });
+        self.toast(ctx, ToastKind::Success, format!("Reinstalling {}", m.name));
+    }
+
     fn queue_install(&mut self, path: PathBuf) {
         self.pending_installs.push_back(Pending::from_path(path));
     }
@@ -849,7 +1515,12 @@ impl App {
             } else {
                 let p = PathBuf::from(&a);
                 if p.exists() {
+                    self.paths.log(&format!("install requested: {a}"));
                     self.queue_install(p);
+                } else {
+                    // Say so rather than doing nothing: a file handed over and then
+                    // ignored looks like the app is broken.
+                    self.toast(ctx, ToastKind::Error, format!("Couldn't find {a}"));
                 }
             }
         }
@@ -870,7 +1541,9 @@ impl App {
             self.pending_links.push(link);
             return;
         }
-        if self.downloads.iter().any(|d| d.mod_id == link.mod_id) {
+        // The same file twice is a double click; another file of the same mod is another
+        // part of it (big mods come in several), so that goes ahead.
+        if self.downloads.iter().any(|d| d.mod_id == link.mod_id && d.file_id == link.file_id) {
             return;
         }
         let (mod_id, file_id) = (link.mod_id, link.file_id);
@@ -907,7 +1580,16 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = client.validate().map_err(|e| e.to_string());
+            // Nexus now and then turns a request away for a moment (too many at once);
+            // that shouldn't leave the app disconnected, so try again a few times.
+            let mut r = client.validate().map_err(|e| e.to_string());
+            for wait in [2, 5, 10] {
+                if !r.as_ref().is_err_and(|e| e.contains("rate limiting")) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                r = client.validate().map_err(|e| e.to_string());
+            }
             let _ = tx.send(Msg::NexusValidated(r));
             ctx.request_repaint();
         });
@@ -982,6 +1664,8 @@ impl App {
         let ctx = ctx.clone();
         let dir = self.paths.downloads_dir();
         let (mut name, mut version) = (name.to_string(), version.to_string());
+        // SKSE only works with the game version it was built for, so it's checked on arrival.
+        let skse_for = if mod_id == nexus::SKSE_MOD_ID { self.game_version.clone() } else { None };
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<Pending> {
                 if name.is_empty() || version.is_empty() {
@@ -1026,6 +1710,12 @@ impl App {
                     .unwrap_or_else(|| format!("{mod_id}-{file_id}.zip"));
                 let dest = dir.join(file_name);
                 client.download(&url, &dest, &progress)?;
+                if let Some(game) = &skse_for
+                    && let Err(e) = skse::check_archive(&dest, game)
+                {
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(e);
+                }
                 let title = install_title(&name, file.as_ref(), multi_part);
                 Ok(Pending {
                     path: dest,
@@ -1041,6 +1731,113 @@ impl App {
         });
     }
 
+    /// SKSE is on its way: being looked up, downloaded, or waiting to install.
+    fn skse_busy(&self) -> bool {
+        self.downloads.iter().any(|d| d.mod_id == nexus::SKSE_MOD_ID)
+    }
+
+    /// Downloads the SKSE build made for the installed game version and queues it for
+    /// install. Builds come from the SKSE site (current ones and its archive of older
+    /// ones) or, when the site only points there, from SKSE's Nexus Mods page. Nothing is
+    /// installed unless the archive really holds the DLL for this game version.
+    fn install_skse(&mut self, ctx: &egui::Context) {
+        if self.skse_busy() {
+            return;
+        }
+        let off = self.skse_off().map(|m| m.name.clone());
+        if self.turn_back_on(ctx, off) {
+            return;
+        }
+        let Some(game_version) = self.game_version.clone() else {
+            let text = if self.game.is_some() {
+                "Couldn't read Skyrim's version, so there's no telling which SKSE fits it"
+            } else {
+                "Point the app at your Skyrim folder in Settings first"
+            };
+            self.toast(ctx, ToastKind::Error, text);
+            return;
+        };
+        let id = self.next_download;
+        self.next_download += 1;
+        let progress = Arc::new(nexus::Progress::default());
+        self.downloads.push(Download { id, mod_id: nexus::SKSE_MOD_ID, file_id: 0, name: "SKSE".into(), progress: progress.clone() });
+
+        // Only Premium accounts can be handed a Nexus file without going through the website.
+        let client = self.nexus.clone().filter(|_| self.is_premium());
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let dir = self.paths.downloads_dir();
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<Option<Pending>> {
+                let http = nexus::plain_http()?;
+                let game = skse::short_version(&game_version);
+                // Without the site there's still the list of archived builds to go on.
+                let site = skse::fetch_site(&http);
+                let build = match (skse::build_for(&game_version, site.as_deref().unwrap_or_default()), site) {
+                    (Some(b), _) => b,
+                    (None, Err(e)) => return Err(e),
+                    (None, Ok(_)) => anyhow::bail!(
+                        "There's no SKSE for game version {game} yet. After a game update it usually takes a few days to appear."
+                    ),
+                };
+                let title = format!("SKSE {}", build.version);
+                let _ = tx.send(Msg::DownloadNamed(id, title.clone()));
+                ctx.request_repaint();
+                let pending = |path: PathBuf, nexus: Option<NexusRef>| Pending { path, name: Some(title.clone()), nexus, replaces: None, cleanup: true };
+                match build.source {
+                    skse::Source::Direct(url) => {
+                        let file_name = url.rsplit('/').next().unwrap_or("skse64.7z").to_string();
+                        let dest = dir.join(file_name);
+                        nexus::download(&http, &url, &dest, &progress)?;
+                        if let Err(e) = skse::check_archive(&dest, &game_version) {
+                            let _ = std::fs::remove_file(&dest);
+                            return Err(e);
+                        }
+                        Ok(Some(pending(dest, None)))
+                    }
+                    skse::Source::Nexus => {
+                        let Some(client) = client else { return Ok(None) };
+                        let mut files: Vec<FileInfo> = client.files(nexus::SKSE_MOD_ID)?.into_iter().filter(FileInfo::is_current).collect();
+                        files.sort_by_key(|f| skse_file_rank(f, &game, &build.version));
+                        // The page holds a file per game version; try the likeliest few and
+                        // keep the one whose contents fit.
+                        let mut last = anyhow::anyhow!("SKSE's Nexus page has no files to download");
+                        for f in files.into_iter().take(3) {
+                            let url = client.download_link(nexus::SKSE_MOD_ID, f.file_id, None, None)?;
+                            let file_name = if f.file_name.is_empty() { format!("skse64-{}.7z", f.file_id) } else { f.file_name.clone() };
+                            let dest = dir.join(file_name);
+                            progress.done.store(0, std::sync::atomic::Ordering::Relaxed);
+                            client.download(&url, &dest, &progress)?;
+                            match skse::check_archive(&dest, &game_version) {
+                                Ok(()) => {
+                                    let nexus = NexusRef { mod_id: nexus::SKSE_MOD_ID, file_id: f.file_id, version: f.version.clone() };
+                                    return Ok(Some(pending(dest, Some(nexus))));
+                                }
+                                Err(e) => {
+                                    let _ = std::fs::remove_file(&dest);
+                                    last = e;
+                                }
+                            }
+                        }
+                        Err(last)
+                    }
+                }
+            })()
+            .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::SkseFetched { id, result });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Switches 18+ mods in Browse on or off and searches again.
+    fn set_show_adult(&mut self, ctx: &egui::Context, on: bool) {
+        self.settings.show_adult = on && self.settings.age_confirmed;
+        self.settings.save(&self.paths);
+        self.browse.results.clear();
+        self.browse.total = 0;
+        self.run_search(ctx, 0);
+    }
+
     fn run_search(&mut self, ctx: &egui::Context, offset: u64) {
         let Some(client) = self.nexus.clone() else { return };
         let query = self.browse.typed.trim().to_string();
@@ -1051,10 +1848,11 @@ impl App {
         self.browse.loading = true;
         self.browse.error = None;
         let generation = self.browse.generation;
+        let adult = self.settings.age_confirmed && self.settings.show_adult;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = client.search(&query, offset, SEARCH_PAGE).map_err(|e| e.to_string());
+            let result = client.search(&query, offset, SEARCH_PAGE, adult).map_err(|e| e.to_string());
             let _ = tx.send(Msg::SearchDone { generation, offset, result });
             ctx.request_repaint();
         });
@@ -1124,7 +1922,7 @@ impl App {
             0 => None,
             nexus::SKSE_MOD_ID => Some(self.skse_available()),
             needs::ADDRESS_LIBRARY_MOD_ID => Some(self.address_library_available()),
-            id => Some(self.installed_from(id).is_some_and(|m| m.enabled)),
+            id => Some(self.library.mods.iter().any(|m| m.enabled && m.nexus.as_ref().is_some_and(|n| n.mod_id == id))),
         }
     }
 
@@ -1198,7 +1996,7 @@ impl App {
 
     /// Whether crashes will leave a report: Crash Logger (or Trainwreck) is in the game folder.
     fn crash_logger_installed(&self) -> bool {
-        self.game.as_ref().is_some_and(|g| crash::logger_installed(&g.data_dir()))
+        self.logger_ready
     }
 
     fn dismiss_crash(&mut self) {
@@ -1351,8 +2149,8 @@ impl App {
                 ui.add(egui::Label::new(w::secondary(&text, p)).truncate());
             });
             match &self.game {
-                Some(g) => {
-                    let skse = g.skse().is_some();
+                Some(_) => {
+                    let skse = self.skse_ready;
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
                         w::dot(ui, if skse { p.green } else { p.text_tertiary });
@@ -1381,9 +2179,34 @@ impl App {
                         Busy::Installing(name) => format!("Installing {name}"),
                         Busy::Applying => "Applying mods…".to_string(),
                         Busy::Restoring => "Restoring…".to_string(),
+                        Busy::Animations => "Updating animations…".to_string(),
                     };
                     ui.add(egui::Label::new(w::secondary(&text, p)).truncate());
                 });
+                // Unpacking a big archive takes a while: show how far along it is.
+                if let Some(progress) = &self.install_progress
+                    && let Some((pct, left)) = progress.status()
+                {
+                    let fraction = progress.fraction().unwrap_or(0.0);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, 4.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 2.0, p.fill_tertiary);
+                        let mut bar = rect;
+                        bar.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+                        ui.painter().rect_filled(bar, 2.0, p.accent);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        let text = match (fraction >= 1.0, left) {
+                            (true, _) => "Unpacked — finishing up…".to_string(),
+                            (false, Some(left)) => format!("Unpacking {pct} · {left}"),
+                            (false, None) => format!("Unpacking {pct}"),
+                        };
+                        ui.add(egui::Label::new(w::secondary(&text, p)).truncate());
+                    });
+                }
             }
             if !self.downloads.is_empty() {
                 ui.add_space(8.0);
@@ -1430,12 +2253,14 @@ impl App {
                                 }
                                 let done = d.progress.done.load(std::sync::atomic::Ordering::Relaxed);
                                 let total = d.progress.total.load(std::sync::atomic::Ordering::Relaxed);
-                                let text = if total > 0 {
-                                    format!("{} of {}", mods::format_size(done), mods::format_size(total))
-                                } else {
-                                    mods::format_size(done)
+                                // "45% of 340 MB · about 2 min left"
+                                let text = match d.progress.status() {
+                                    Some((pct, Some(left))) => format!("{pct} of {} · {left}", mods::format_size(total)),
+                                    Some((pct, None)) => format!("{pct} of {}", mods::format_size(total)),
+                                    None => mods::format_size(done),
                                 };
-                                ui.label(w::secondary(&text, p));
+                                ui.add(egui::Label::new(w::secondary(&text, p)).truncate())
+                                    .on_hover_text(format!("{} of {}", mods::format_size(done), mods::format_size(total)));
                             });
                         });
                     }
@@ -1631,11 +2456,13 @@ impl App {
         let mut rows: Vec<(usize, egui::Rect)> = Vec::new();
         let mut open_req: Option<PathBuf> = None;
         let mut update_req: Option<(String, u64, String, String)> = None;
+        let mut reinstall_req: Option<String> = None;
         let mut url_req: Option<String> = None;
         let mut find_req: Option<String> = None;
         let mut turn_on_req: Option<String> = None;
         let mut reqs_req: Option<(u64, String)> = None;
         let mut install_address_library = false;
+        let mut install_skse = false;
         let updates_available = self.library.mods.iter().filter(|m| self.update_for(m).is_some()).count();
         // What each mod is missing, worked out once per frame rather than per row.
         let missing: HashMap<String, Missing> = self
@@ -1647,6 +2474,27 @@ impl App {
             .filter(|(_, x)| !x.is_empty())
             .collect();
         let game = self.game_label();
+
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if self.fnis_ready
+                && w::pill(ui, Some(icon::PLAY), "Animations", PillStyle::Secondary)
+                    .on_hover_text("Build your animation mods into the game (FNIS)")
+                    .clicked()
+            {
+                self.open_animations();
+            }
+            let on = self.reorder_library;
+            let style = if on { PillStyle::Primary } else { PillStyle::Secondary };
+            if w::pill(ui, Some(if on { icon::CHECK } else { icon::LIST }), if on { "Done" } else { "Reorder" }, style)
+                .on_hover_text(if on { "Stop moving mods and go back to switching them on and off" } else { "Drag mods to change their place in the list" })
+                .clicked()
+            {
+                self.reorder_library = !on;
+                self.drag = None;
+            }
+        });
+        ui.add_space(10.0);
+        let reorder = self.reorder_library;
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if filter.is_empty() {
@@ -1697,8 +2545,12 @@ impl App {
                     });
                     let lifted = self.lifted(Page::Library, idx);
                     let m = &mut self.library.mods[idx];
-                    let (resp, _) = w::row_drag(ui, &m.id, lifted, |ui| {
-                        if w::toggle(ui, &mut m.enabled).changed() {
+                    let key = m.id.clone();
+                    let contents = |ui: &mut Ui| {
+                        if reorder {
+                            // The whole row is a handle while reordering; the switch rests.
+                            ui.add_enabled_ui(false, |ui| w::toggle(ui, &mut m.enabled));
+                        } else if w::toggle(ui, &mut m.enabled).changed() {
                             toggled = true;
                         }
                         ui.add_space(8.0);
@@ -1729,8 +2581,8 @@ impl App {
                                 // Shortcuts to whatever this mod is missing.
                                 if !lacking.is_empty() {
                                     ui.separator();
-                                    if lacking.skse && ui.button("Get SKSE").clicked() {
-                                        url_req = Some(SKSE_URL.to_string());
+                                    if lacking.skse && ui.button("Install SKSE").clicked() {
+                                        install_skse = true;
                                     }
                                     if lacking.address_library && ui.button("Install Address Library").clicked() {
                                         install_address_library = true;
@@ -1763,6 +2615,13 @@ impl App {
                                     }
                                 });
                                 ui.separator();
+                                if ui
+                                    .button("Reinstall…")
+                                    .on_hover_text("Install this mod again in place of the copy that's here — pick another file or other options")
+                                    .clicked()
+                                {
+                                    reinstall_req = Some(id.clone());
+                                }
                                 if ui.button(RichText::new("Remove…").color(p.red)).clicked() {
                                     self.confirm_remove = Some(id.clone());
                                 }
@@ -1834,8 +2693,9 @@ impl App {
                                 });
                             });
                         });
-                    });
-                    if resp.drag_started() && self.drag.is_none() {
+                    };
+                    let (resp, _) = if reorder { w::row_drag(ui, &key, lifted, contents) } else { w::row(ui, contents) };
+                    if reorder && resp.drag_started() && self.drag.is_none() {
                         self.drag = Some(Drag { page: Page::Library, from: idx, decided: false });
                     }
                     rows.push((idx, resp.rect));
@@ -1850,7 +2710,11 @@ impl App {
             }
 
             ui.add_space(12.0);
-            let mut hint = String::from("Drag a mod to change its place. Mods lower in the list win when files overlap.");
+            let mut hint = String::from(if reorder {
+                "Drag a mod to change its place, then press Done. Mods lower in the list win when files overlap."
+            } else {
+                "Press Reorder to move mods. Mods lower in the list win when files overlap."
+            });
             if let Some(r) = &self.last_report
                 && r.conflicts > 0
             {
@@ -1872,8 +2736,14 @@ impl App {
         if let Some((id, mod_id, name, version)) = update_req {
             self.install_from_nexus(ui.ctx(), mod_id, &name, &version, Some(id), false);
         }
+        if let Some(id) = reinstall_req {
+            self.reinstall(ui.ctx(), &id);
+        }
         if install_address_library {
             self.install_address_library(ui.ctx());
+        }
+        if install_skse {
+            self.install_skse(ui.ctx());
         }
         if let Some(name) = find_req {
             self.find_on_nexus(name);
@@ -2016,6 +2886,22 @@ impl App {
                 ui.add_space(4.0);
                 w::spinner(ui, p.accent);
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut on = self.settings.age_confirmed && self.settings.show_adult;
+                let hover = "Include mods marked as adult content on Nexus Mods";
+                // A fixed id: the spinner beside the heading comes and goes with each search,
+                // and a switch numbered after it would restart its slide every time.
+                let switched = ui.push_id("adult-toggle", |ui| w::toggle(ui, &mut on)).inner;
+                if switched.on_hover_text(hover).changed() {
+                    if on && !self.settings.age_confirmed {
+                        // Stays off until they've said they're old enough.
+                        self.confirm_age = true;
+                    } else {
+                        self.set_show_adult(ui.ctx(), on);
+                    }
+                }
+                ui.label(w::secondary("18+", p)).on_hover_text(hover);
+            });
         });
         ui.add_space(6.0);
 
@@ -2094,7 +2980,12 @@ impl App {
                                 ui.add_space(8.0);
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     ui.vertical(|ui| {
-                                        ui.add(egui::Label::new(w::title(&m.name)).truncate());
+                                        ui.horizontal(|ui| {
+                                            if m.adult_content {
+                                                w::badge(ui, "18+", p.red);
+                                            }
+                                            ui.add(egui::Label::new(w::title(&m.name)).truncate());
+                                        });
                                         let mut meta = Vec::new();
                                         if !m.author.is_empty() {
                                             meta.push(format!("by {}", m.author));
@@ -2241,6 +3132,15 @@ impl App {
                     });
                     self.save_plugins(ui.ctx());
                 }
+                let style = if self.reorder { PillStyle::Primary } else { PillStyle::Secondary };
+                let label = if self.reorder { "Done" } else { "Reorder" };
+                if w::pill(ui, Some(if self.reorder { icon::CHECK } else { icon::LIST }), label, style)
+                    .on_hover_text(if self.reorder { "Stop moving plugins and go back to switching them on and off" } else { "Drag plugins to change when they load" })
+                    .clicked()
+                {
+                    self.reorder = !self.reorder;
+                    self.drag = None;
+                }
             });
         });
         ui.add_space(16.0);
@@ -2339,9 +3239,13 @@ impl App {
                     );
                     let owner = owners.get(&name.to_ascii_lowercase());
                     let lifted = self.lifted(Page::Plugins, i);
+                    let reorder = self.reorder;
                     let contents = |ui: &mut Ui| {
                         if core {
                             w::locked_toggle(ui).on_hover_text("Part of the game — always loaded");
+                        } else if reorder {
+                            // The whole row is a handle while reordering; the switch rests.
+                            ui.add_enabled_ui(false, |ui| w::toggle(ui, &mut self.plugins[i].enabled));
                         } else if w::toggle(ui, &mut self.plugins[i].enabled).changed() {
                             changed = true;
                         }
@@ -2356,7 +3260,7 @@ impl App {
                         ui.add_space(10.0);
                         // Trailing controls go down first so the text truncates around them.
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if !core {
+                            if !core && reorder {
                                 ui.add_enabled_ui(i + 1 < count && !self.plugins[i + 1].core, |ui| {
                                     if w::icon_button(ui, icon::CHEVRON_DOWN, "Load later").clicked() {
                                         move_req = Some((i, 1));
@@ -2415,7 +3319,7 @@ impl App {
                         });
                     };
                     // The game's own plugins stay put; only the user's can be dragged.
-                    if core {
+                    if core || !reorder {
                         w::row(ui, contents);
                     } else {
                         let (resp, _) = w::row_drag(ui, &name, lifted, contents);
@@ -2445,7 +3349,11 @@ impl App {
             }
             ui.add_space(12.0);
             ui.label(w::secondary(
-                "Plugins load top to bottom — drag one to change when it loads. Light plugins (ESL) don't count toward the 254 limit.",
+                if self.reorder {
+                    "Drag a plugin, or use its arrows, to change when it loads. Press Done to switch plugins on and off again."
+                } else {
+                    "Plugins load top to bottom — press Reorder to move them. Light plugins (ESL) don't count toward the 254 limit."
+                },
                 p,
             ));
         });
@@ -2561,9 +3469,15 @@ impl App {
             ui.add_space(6.0);
             w::grouped(ui, |ui| {
                 let (root, skse) = match &self.game {
-                    Some(g) => (Some(g.root.clone()), g.skse().is_some()),
+                    Some(g) => (Some(g.root.clone()), self.skse_ready),
                     None => (None, false),
                 };
+                let skse_busy = self.skse_busy();
+                // Offer it when it's neither in the game folder nor about to be put there.
+                let skse_wanted = root.is_some() && !self.skse_available();
+                let game_version = self.game_version.as_deref().map(skse::short_version);
+                let skse_off = self.skse_off().is_some();
+                let logger_off = self.nexus_mod_off(crash::LOGGER_MOD_ID).is_some();
                 w::row(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.label(w::title("Skyrim Special Edition"));
@@ -2590,6 +3504,10 @@ impl App {
                         ui.label(w::secondary(
                             if skse {
                                 "Installed — Play launches through SKSE"
+                            } else if skse_busy {
+                                "Getting the build for your game…"
+                            } else if skse_off {
+                                "Installed, but turned off in the Library. Play launches the game directly."
                             } else {
                                 "Not installed — many mods need it. Play launches the game directly."
                             },
@@ -2597,8 +3515,20 @@ impl App {
                         ));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !skse && w::pill(ui, Some(icon::OPEN), "Get SKSE", PillStyle::Ghost).clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(SKSE_URL));
+                        if skse_busy {
+                            w::spinner(ui, p.accent);
+                        } else if skse_off {
+                            if w::pill(ui, Some(icon::CHECK), "Turn on", PillStyle::Primary).clicked() {
+                                self.install_skse(ui.ctx());
+                            }
+                        } else if skse_wanted {
+                            let hover = match &game_version {
+                                Some(v) => format!("Downloads the SKSE made for your game, version {v}"),
+                                None => "Downloads the SKSE made for your version of the game".to_string(),
+                            };
+                            if w::pill(ui, Some(icon::DOWNLOAD), "Install", PillStyle::Primary).on_hover_text(hover).clicked() {
+                                self.install_skse(ui.ctx());
+                            }
                         }
                     });
                 });
@@ -2612,6 +3542,8 @@ impl App {
                         ui.label(w::secondary(
                             if logger {
                                 "Crash Logger is installed — when Skyrim crashes, the reason shows up in the Library"
+                            } else if logger_off {
+                                "Crash Logger is installed, but turned off in the Library"
                             } else {
                                 "Not set up — install Crash Logger so a crash leaves a report you can read here"
                             },
@@ -2621,6 +3553,10 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if busy {
                             w::spinner(ui, p.accent);
+                        } else if !logger && logger_off {
+                            if w::pill(ui, Some(icon::CHECK), "Turn on", PillStyle::Secondary).clicked() {
+                                self.install_crash_logger(ui.ctx());
+                            }
                         } else if !logger && skse && w::pill(ui, Some(icon::DOWNLOAD), "Install", PillStyle::Secondary).clicked() {
                             self.install_crash_logger(ui.ctx());
                         }
@@ -2861,20 +3797,22 @@ impl App {
                 None => text.push_str(" No mod was named."),
             }
             self.notice(ui, p, p.red, &text, Some("Details"), |s| s.show_crash = true);
-        } else if self.game.as_ref().is_some_and(|g| g.skse().is_some()) && !self.crash_logger_installed() {
+        } else if self.skse_ready && !self.crash_logger_installed() {
             let ctx = ui.ctx().clone();
-            self.notice(
-                ui,
-                p,
-                p.accent,
-                "If Skyrim crashes, nothing records why yet. Crash Logger writes a report you can read here.",
-                Some("Install Crash Logger"),
-                move |s| s.install_crash_logger(&ctx),
-            );
+            let (text, action) = if self.nexus_mod_off(crash::LOGGER_MOD_ID).is_some() {
+                ("If Skyrim crashes, nothing records why — Crash Logger is installed but turned off.", "Turn it on")
+            } else {
+                ("If Skyrim crashes, nothing records why yet. Crash Logger writes a report you can read here.", "Install Crash Logger")
+            };
+            self.notice(ui, p, p.accent, text, Some(action), move |s| s.install_crash_logger(&ctx));
         }
     }
 
     fn install_crash_logger(&mut self, ctx: &egui::Context) {
+        let off = self.nexus_mod_off(crash::LOGGER_MOD_ID).map(|m| m.name.clone());
+        if self.turn_back_on(ctx, off) {
+            return;
+        }
         if self.nexus.is_none() {
             self.toast(ctx, ToastKind::Error, "Connect your Nexus Mods account in Settings first");
             return;
@@ -2895,8 +3833,8 @@ impl App {
         let address = count(|m| m.address_library);
         if skse > 0 {
             let ctx = ui.ctx().clone();
-            let text = format!("{} SKSE, which isn't installed. Download it and drop the archive in here.", mods(skse));
-            self.notice(ui, p, p.orange, &text, Some("Get SKSE"), move |_| ctx.open_url(egui::OpenUrl::new_tab(SKSE_URL)));
+            let text = format!("{} SKSE, which isn't installed.", mods(skse));
+            self.notice(ui, p, p.orange, &text, Some("Install SKSE"), move |s| s.install_skse(&ctx));
         }
         if address > 0 {
             let ctx = ui.ctx().clone();
@@ -2995,6 +3933,10 @@ impl App {
     }
 
     fn install_address_library(&mut self, ctx: &egui::Context) {
+        let off = self.address_library_off().map(|m| m.name.clone());
+        if self.turn_back_on(ctx, off) {
+            return;
+        }
         if self.nexus.is_none() {
             self.toast(ctx, ToastKind::Error, "Connect your Nexus Mods account in Settings first");
             return;
@@ -3100,6 +4042,8 @@ impl App {
         enum Fix {
             None,
             Installed,
+            /// In the Library but switched off: the mod's name.
+            TurnOn(String),
             Skse,
             AddressLibrary,
             Nexus(u64, String),
@@ -3120,6 +4064,17 @@ impl App {
                             (needs::ADDRESS_LIBRARY_MOD_ID, _) => Fix::AddressLibrary,
                             (id, _) => Fix::Nexus(id, req.name.clone()),
                         };
+                        // Already in the Library, just switched off? Then it only needs turning on.
+                        let off = match &fix {
+                            Fix::Skse => self.skse_off(),
+                            Fix::AddressLibrary => self.address_library_off(),
+                            Fix::Nexus(id, _) => self.nexus_mod_off(*id),
+                            _ => None,
+                        };
+                        let fix = match off {
+                            Some(m) => Fix::TurnOn(m.name.clone()),
+                            None => fix,
+                        };
                         (req.name.clone(), req.notes.clone(), fix)
                     })
                     .collect()
@@ -3129,6 +4084,9 @@ impl App {
 
         let mut close = false;
         let mut install_al = false;
+        let mut install_skse = false;
+        let mut turn_on: Option<String> = None;
+        let skse_busy = self.skse_busy();
         let mut install: Option<(u64, String)> = None;
         let modal = egui::Modal::new(egui::Id::new("requirements"))
             .frame(w::card_frame(p).inner_margin(Margin::same(22)))
@@ -3163,12 +4121,22 @@ impl App {
                                                 match fix {
                                                     Fix::None => {}
                                                     Fix::Installed => w::badge(ui, "Installed", p.green),
-                                                    Fix::Skse => {
-                                                        if w::pill(ui, Some(icon::OPEN), "Get SKSE", PillStyle::Secondary)
-                                                            .on_hover_text("SKSE lives on its own site, not Nexus")
+                                                    Fix::TurnOn(name) => {
+                                                        if w::pill(ui, Some(icon::CHECK), "Turn on", PillStyle::Primary)
+                                                            .on_hover_text(format!("{name} is installed but turned off"))
                                                             .clicked()
                                                         {
-                                                            ui.ctx().open_url(egui::OpenUrl::new_tab(SKSE_URL));
+                                                            turn_on = Some(name.clone());
+                                                        }
+                                                    }
+                                                    Fix::Skse => {
+                                                        if skse_busy {
+                                                            w::spinner(ui, p.accent);
+                                                        } else if w::pill(ui, Some(icon::DOWNLOAD), "Install", PillStyle::Primary)
+                                                            .on_hover_text("Downloads the SKSE made for your version of the game")
+                                                            .clicked()
+                                                        {
+                                                            install_skse = true;
                                                         }
                                                     }
                                                     Fix::AddressLibrary => {
@@ -3247,6 +4215,12 @@ impl App {
             });
         if install_al {
             self.install_address_library(ctx);
+        }
+        if install_skse {
+            self.install_skse(ctx);
+        }
+        if turn_on.is_some() {
+            self.turn_back_on(ctx, turn_on);
         }
         if let Some((id, name)) = install {
             self.install_from_nexus(ctx, id, &name, "", None, false);
@@ -3496,6 +4470,32 @@ impl App {
             }
         }
 
+        if self.confirm_age {
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::new("confirm-age"))
+                .frame(w::card_frame(p).inner_margin(Margin::same(22)))
+                .show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(RichText::new("Show 18+ mods?").font(egui::FontId::new(17.0, theme::bold())));
+                    ui.add_space(6.0);
+                    ui.label(w::secondary("Browse will include mods that Nexus Mods marks as adult content — nudity, sexual content and extreme violence. Only turn this on if you're 18 or older.", p));
+                    ui.add_space(18.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if w::pill(ui, None, "I'm 18 or older", PillStyle::Primary).clicked() {
+                            self.settings.age_confirmed = true;
+                            self.set_show_adult(ctx, true);
+                            close = true;
+                        }
+                        if w::pill(ui, None, "Cancel", PillStyle::Secondary).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close || modal.should_close() {
+                self.confirm_age = false;
+            }
+        }
+
         if self.confirm_restore {
             let mut close = false;
             let modal = egui::Modal::new(egui::Id::new("confirm-restore"))
@@ -3534,10 +4534,21 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Background work is picked up here rather than while drawing, because this still
+    /// runs when the window is minimised: downloads, installs and links from the browser
+    /// keep moving instead of waiting for the window to come back.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        self.pump(ctx);
+        // While something is under way, keep checking in: a worker that finishes while
+        // the window is minimised can't always wake it, and its result would sit unseen.
+        if self.busy.is_some() || self.connecting || !self.downloads.is_empty() || !self.pending_installs.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
-        self.pump(&ctx);
         let p = theme::palette(&ctx);
 
         // Liquid Glass: the sidebar and the page are two rounded panes of glass floating
@@ -3582,6 +4593,8 @@ impl eframe::App for App {
         if self.req_sheet.is_some() {
             self.requirements_sheet(&ctx, &p);
         }
+        self.wizard_sheet(&ctx, &p);
+        self.animations_sheet(&ctx, &p);
         if self.show_crash {
             self.crash_modal(&ctx, &p);
         }
@@ -3609,7 +4622,60 @@ mod tests {
             category_name: Some(category.into()),
             file_name: String::new(),
             size_kb: 0,
+            description: None,
         }
+    }
+
+    fn lib_mod(name: &str, enabled: bool, root_files: &[&str], nexus_id: Option<u64>) -> Mod {
+        Mod {
+            id: name.to_ascii_lowercase(),
+            name: name.into(),
+            enabled,
+            installed_at: 0,
+            file_count: 1,
+            size_bytes: 1,
+            plugins: Vec::new(),
+            source: String::new(),
+            root_files: root_files.iter().map(|s| s.to_string()).collect(),
+            nexus: nexus_id.map(|mod_id| NexusRef { mod_id, file_id: 1, version: "1".into() }),
+        }
+    }
+
+    #[test]
+    fn switched_off_mods_are_found_instead_of_reinstalled() {
+        const SKSE: &[&str] = &["skse64_1_6_1170.dll", "skse64_loader.exe"];
+        let is_skse = |m: &Mod| carries_skse(m, Some("1.6.1170.0"));
+        let from = |id: u64| move |m: &Mod| m.nexus.as_ref().is_some_and(|n| n.mod_id == id);
+
+        // Installed but off: that's the one to turn on.
+        let mods = vec![lib_mod("SkyUI", true, &[], Some(12604)), lib_mod("SKSE 2.2.6", false, SKSE, None)];
+        assert_eq!(switched_off(&mods, is_skse).map(|m| m.name.as_str()), Some("SKSE 2.2.6"));
+        // Switched on: nothing to do.
+        let on = vec![lib_mod("SKSE 2.2.6", true, SKSE, None)];
+        assert!(switched_off(&on, is_skse).is_none());
+        // An off copy doesn't matter while another copy is on.
+        let both = vec![lib_mod("Old", false, SKSE, None), lib_mod("New", true, SKSE, None)];
+        assert!(switched_off(&both, is_skse).is_none());
+        // Not in the Library at all: really does need installing.
+        assert!(switched_off(&[lib_mod("SkyUI", false, &[], Some(12604))], is_skse).is_none());
+        // An SKSE for another game version can't stand in for the right one.
+        assert!(switched_off(&mods, |m| carries_skse(m, Some("1.7.104.0"))).is_none());
+        assert!(carries_skse(&mods[1], None));
+
+        // Mods from Nexus are matched by the page they came from.
+        assert_eq!(switched_off(&[lib_mod("SkyUI", false, &[], Some(12604))], from(12604)).map(|m| m.name.as_str()), Some("SkyUI"));
+        assert!(switched_off(&mods, from(12604)).is_none());
+        assert!(switched_off(&mods, from(999)).is_none());
+    }
+
+    #[test]
+    fn skse_files_ranked_by_game_version() {
+        let named = FileInfo { description: Some("For game version 1.7.104".into()), ..file("SKSE64 Anniversary Edition", "MAIN") };
+        let versioned = FileInfo { version: "2.3.1".into(), ..file("SKSE64", "OLD_VERSION") };
+        let other = FileInfo { file_name: "skse64_2_02_06_gog.7z".into(), ..file("SKSE64 GOG", "MAIN") };
+        let rank = |f: &FileInfo| skse_file_rank(f, "1.7.104", "2.3.1");
+        assert_eq!((rank(&named), rank(&versioned), rank(&other)), (0, 1, 2));
+        assert_eq!(skse_file_rank(&other, "1.6.1179", "2.2.6"), 1);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::archive;
+use crate::fomod;
 use crate::game::{self, Game, Plugin};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -294,7 +295,13 @@ fn looks_like_data_dir(dir: &Path) -> bool {
 /// Finds the folder inside an extracted archive that should map onto Skyrim/Data.
 fn find_data_root(extracted: &Path) -> PathBuf {
     let mut best: Option<(usize, PathBuf)> = None;
-    for entry in WalkDir::new(extracted).max_depth(4).into_iter().flatten() {
+    // Game-root folders are never Data, whatever is inside them: an ENB preset keeps its
+    // own "Textures" and "Shaders" under enbseries.
+    let walk = WalkDir::new(extracted)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !(e.file_type().is_dir() && is_root_item(&e.file_name().to_string_lossy(), true)));
+    for entry in walk.flatten() {
         if !entry.file_type().is_dir() {
             continue;
         }
@@ -345,54 +352,126 @@ fn move_dir(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Installs a mod from a .zip/.7z archive or an already-extracted folder.
-/// Does not deploy; call `deploy` afterwards.
-pub fn install(paths: &Paths, source: &Path) -> Result<Mod> {
+/// A mod's own installer, found in its archive: the questions to ask, and the folder
+/// its file paths are relative to.
+pub struct Installer {
+    pub base: PathBuf,
+    pub config: fomod::Config,
+}
+
+/// An archive that's been unpacked but isn't a mod in the Library yet. If it brought an
+/// installer, the user's answers decide which of its files `finish` keeps.
+pub struct Prepared {
+    id: String,
+    pub name: String,
+    source: PathBuf,
+    staging: PathBuf,
+    pub installer: Option<Installer>,
+}
+
+impl Prepared {
+    /// Throws the unpacked files away (the user backed out of the installer).
+    pub fn discard(self) {
+        let _ = fs::remove_dir_all(&self.staging);
+    }
+}
+
+/// Unpacks a .zip/.7z/.rar archive (or copies an already-extracted folder) and looks for
+/// an installer inside it. `progress` follows the unpacking.
+pub fn prepare(paths: &Paths, source: &Path, progress: Option<&crate::nexus::Progress>) -> Result<Prepared> {
     let stem = source
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Mod".into());
     let name = pretty_name(&stem);
-    let id = format!("{}-{}", sanitize(&name), now());
+    // Never the id of a mod that's already there: finishing (or failing) clears that folder.
+    let stamp = format!("{}-{}", sanitize(&name), now());
+    let mut id = stamp.clone();
+    let mut n = 2;
+    while paths.mod_dir(&id).exists() || paths.staging_dir().join(&id).exists() {
+        id = format!("{stamp}-{n}");
+        n += 1;
+    }
     let staging = paths.staging_dir().join(&id);
-    let _ = fs::remove_dir_all(&staging);
 
-    if source.is_dir() {
-        copy_dir(source, &staging)?;
+    let unpacked = if source.is_dir() {
+        copy_dir(source, &staging)
     } else if archive::is_supported(source) {
-        archive::extract(source, &staging)?;
+        archive::extract(source, &staging, progress)
     } else {
         bail!("That doesn't look like a mod archive or folder.");
+    };
+    if let Err(e) = unpacked {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
     }
 
-    let data_root = find_data_root(&staging);
-    let dest = paths.mod_dir(&id);
+    // An installer we can't read isn't fatal: the archive is installed as it comes.
+    let installer = fomod::find(&staging).and_then(|(base, config)| match fomod::load(&config) {
+        Ok(config) => Some(Installer { base, config }),
+        Err(e) => {
+            paths.log(&format!("{name}: {e:#}"));
+            None
+        }
+    });
+    Ok(Prepared { id, name, source: source.to_path_buf(), staging, installer })
+}
+
+/// Turns an unpacked archive into a Library mod. `picked` is the list of files chosen
+/// through the mod's installer; without it the archive's own layout is used.
+/// Does not deploy; call `deploy` afterwards.
+pub fn finish(paths: &Paths, prepared: Prepared, picked: Option<&[fomod::FileItem]>) -> Result<Mod> {
+    let assembled = paths.staging_dir().join(format!("{}-picked", prepared.id));
+    let result = finish_inner(paths, &prepared, picked, &assembled);
+    let _ = fs::remove_dir_all(&prepared.staging);
+    let _ = fs::remove_dir_all(&assembled);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(paths.mod_dir(&prepared.id));
+    }
+    result
+}
+
+fn finish_inner(paths: &Paths, prepared: &Prepared, picked: Option<&[fomod::FileItem]>, assembled: &Path) -> Result<Mod> {
+    let Prepared { id, name, source, staging, installer } = prepared;
+    let dest = paths.mod_dir(id);
     let _ = fs::remove_dir_all(&dest);
 
-    // Game-root files (DLSS DLLs, ENB, SKSE) sit beside the Data folder in the archive, or
-    // mixed in with the game folders when there is no Data wrapper.
-    let is_data_folder = data_root
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("data"));
-    let beside_data = data_root.parent().map(Path::to_path_buf);
+    let root_files = match (picked, installer) {
+        (Some(plan), Some(installer)) => {
+            // The installer's destinations are already relative to Data.
+            let _ = fs::remove_dir_all(assembled);
+            if fomod::copy_plan(&installer.base, plan, assembled)? == 0 {
+                bail!("Nothing was chosen to install.");
+            }
+            move_dir(assembled, &dest)?;
+            collect_root_items(&dest, &dest.join(ROOT_DIR))?
+        }
+        _ => {
+            let data_root = find_data_root(staging);
+            // Game-root files (DLSS DLLs, ENB, SKSE) sit beside the Data folder in the archive,
+            // or mixed in with the game folders when there is no Data wrapper.
+            let is_data_folder = data_root
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("data"));
+            let beside_data = data_root.parent().map(Path::to_path_buf);
 
-    move_dir(&data_root, &dest)?;
-    let search = match (is_data_folder, beside_data) {
-        (true, Some(parent)) => parent,
-        _ => dest.clone(),
+            move_dir(&data_root, &dest)?;
+            let search = match (is_data_folder, beside_data) {
+                (true, Some(parent)) => parent,
+                _ => dest.clone(),
+            };
+            collect_root_items(&search, &dest.join(ROOT_DIR))?
+        }
     };
-    let root_files = collect_root_items(&search, &dest.join(ROOT_DIR))?;
-    let _ = fs::remove_dir_all(&staging);
 
     let (file_count, size_bytes, plugins) = dir_stats(&dest);
     if file_count == 0 {
-        let _ = fs::remove_dir_all(&dest);
         bail!("The archive was empty, or didn't contain any game files.");
     }
 
     Ok(Mod {
-        id,
-        name,
+        id: id.clone(),
+        name: name.clone(),
         enabled: true,
         installed_at: now(),
         file_count,
@@ -400,6 +479,27 @@ pub fn install(paths: &Paths, source: &Path) -> Result<Mod> {
         plugins,
         source: source.display().to_string(),
         root_files,
+        nexus: None,
+    })
+}
+
+/// Describes a mod folder that a tool filled in (FNIS's generated files, say) so it can
+/// sit in the Library like any other mod.
+pub fn adopt(paths: &Paths, id: &str, name: &str, source: &str) -> Result<Mod> {
+    let (file_count, size_bytes, plugins) = dir_stats(&paths.mod_dir(id));
+    if file_count == 0 {
+        bail!("{name} came out empty.");
+    }
+    Ok(Mod {
+        id: id.to_string(),
+        name: name.to_string(),
+        enabled: true,
+        installed_at: now(),
+        file_count,
+        size_bytes,
+        plugins,
+        source: source.to_string(),
+        root_files: Vec::new(),
         nexus: None,
     })
 }
@@ -621,5 +721,123 @@ mod tests {
         );
         assert_eq!(pretty_name("SSE Engine Fixes 7.0.21 (Part 1) for 1.7.104 - GitHub"), "SSE Engine Fixes 7.0.21 (Part 1) for 1.7.104 - GitHub");
         assert_eq!(pretty_name("Some Mod v1.2"), "Some Mod");
+    }
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+    use std::io::Write;
+
+    const CONFIG: &str = r#"<config>
+  <moduleName>Lanterns</moduleName>
+  <requiredInstallFiles><file source="Core\Lanterns.esp" destination="Lanterns.esp" /></requiredInstallFiles>
+  <installSteps order="Explicit">
+    <installStep name="Look">
+      <optionalFileGroups order="Explicit">
+        <group name="Textures" type="SelectExactlyOne">
+          <plugins order="Explicit">
+            <plugin name="2K"><description>Smaller.</description>
+              <files><folder source="Options/2K" destination="textures" /></files>
+              <typeDescriptor><type name="Recommended"/></typeDescriptor></plugin>
+            <plugin name="4K"><description>Sharper.</description>
+              <files><folder source="Options/4K" destination="textures" /></files>
+              <typeDescriptor><type name="Optional"/></typeDescriptor></plugin>
+          </plugins>
+        </group>
+      </optionalFileGroups>
+    </installStep>
+  </installSteps>
+</config>"#;
+
+    /// A zip laid out the way such mods are published: a wrapper folder holding `fomod`
+    /// and every variant side by side.
+    fn archive(dir: &Path) -> PathBuf {
+        let path = dir.join("Lanterns-1234-1-0-1700000000.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        for (name, body) in [
+            ("Lanterns 1.0/FOMOD/moduleconfig.xml", CONFIG),
+            ("Lanterns 1.0/Core/Lanterns.esp", "TES4"),
+            ("Lanterns 1.0/Options/2K/lantern.dds", "2k"),
+            ("Lanterns 1.0/Options/4K/lantern.dds", "4k"),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    /// An ENB preset: everything belongs next to the game, including the Textures and
+    /// Shaders folders it keeps under enbseries.
+    #[test]
+    fn enb_preset_goes_beside_the_game() {
+        let root = std::env::temp_dir().join(format!("smm-enb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src").join("My Preset");
+        for (file, text) in [
+            ("enbseries.ini", "a"),
+            ("enblocal.ini", "b"),
+            ("d3d11.dll", "c"),
+            ("enbseries/enbeffect.fx", "d"),
+            ("enbseries/Textures/lut.png", "e"),
+            ("enbseries/Shaders/x.fxh", "f"),
+        ] {
+            let p = src.join(file);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+        let paths = Paths { root: root.join("app") };
+        let m = finish(&paths, prepare(&paths, &src, None).unwrap(), None).unwrap();
+        assert_eq!(m.root_files, ["d3d11.dll", "enblocal.ini", "enbseries", "enbseries.ini"]);
+        let dest = paths.mod_dir(&m.id).join(ROOT_DIR);
+        assert!(dest.join("enbseries/Textures/lut.png").is_file());
+        assert!(dest.join("enbseries/enbeffect.fx").is_file());
+        assert_eq!(m.file_count, 6);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installs_what_was_picked() {
+        let root = std::env::temp_dir().join(format!("smm-installer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for sub in ["mods", "staging"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        let paths = Paths { root: root.clone() };
+        let zip = archive(&root);
+        let env = fomod::Env::default();
+
+        // The installer is found whatever the case of its folder and file names.
+        let progress = crate::nexus::Progress::default();
+        let prepared = prepare(&paths, &zip, Some(&progress)).unwrap();
+        // Unpacking was followed to the end: every byte of the four files counted.
+        let (done, total) = (progress.done.load(std::sync::atomic::Ordering::Relaxed), progress.total.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!((done, total), (CONFIG.len() as u64 + 8, CONFIG.len() as u64 + 8));
+        assert_eq!(progress.status().map(|s| s.0).as_deref(), Some("100%"));
+        let installer = prepared.installer.as_ref().expect("installer found");
+        assert_eq!(installer.config.name, "Lanterns");
+        let mut choices = fomod::Choices::default();
+        installer.config.prepare_step(0, &mut choices, &env);
+        installer.config.click(0, 0, 1, &mut choices, &env);
+        let plan = installer.config.plan(&choices, &env);
+
+        let m = finish(&paths, prepared, Some(&plan)).unwrap();
+        assert_eq!(m.plugins, ["Lanterns.esp"]);
+        assert_eq!(m.file_count, 2);
+        let dir = paths.mod_dir(&m.id);
+        assert_eq!(fs::read_to_string(dir.join("textures/lantern.dds")).unwrap(), "4k");
+        // Nothing from the installer itself or the variants left behind.
+        assert!(!dir.join("fomod").exists() && !dir.join("Options").exists());
+        assert_eq!(fs::read_dir(paths.staging_dir()).unwrap().count(), 0);
+
+        // Backing out leaves nothing behind either.
+        prepare(&paths, &zip, None).unwrap().discard();
+        assert_eq!(fs::read_dir(paths.staging_dir()).unwrap().count(), 0);
+        // Picking nothing is an error, not an empty mod.
+        let prepared = prepare(&paths, &zip, None).unwrap();
+        assert!(finish(&paths, prepared, Some(&[])).is_err());
+        assert_eq!(fs::read_dir(paths.mods_dir()).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 }

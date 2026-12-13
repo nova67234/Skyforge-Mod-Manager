@@ -19,6 +19,8 @@ sevenz-rust2 = "0.19"
 unrar = "0.5"
 rfd = "0.17"
 anyhow = "1"
+# Reads the option lists of mods with their own installers (src/fomod.rs).
+roxmltree = "0.20"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 

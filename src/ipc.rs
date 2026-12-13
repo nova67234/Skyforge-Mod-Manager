@@ -19,7 +19,17 @@ pub fn forward(args: &[String]) -> bool {
     };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let payload = format!("skyrim-mod-manager\n{}", args.join("\n"));
-    stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok()
+    if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    // Say that's everything, then wait for the running app to answer. Leaving straight
+    // away can make Windows drop the connection before the app has read a word of it,
+    // and the link or file would be lost without a trace.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut ack = [0u8; 2];
+    let _ = stream.read(&mut ack);
+    true
 }
 
 pub struct Listener(TcpListener);
@@ -45,6 +55,8 @@ impl Listener {
                     continue;
                 }
                 on_args(lines.filter(|l| !l.is_empty()).map(str::to_string).collect());
+                // Lets the sender know it can go.
+                let _ = stream.write_all(b"ok");
             }
         });
     }
